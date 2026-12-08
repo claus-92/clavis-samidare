@@ -60,5 +60,15 @@
     }
   ],
   "channelParameters": [],
-  "groupParameters": []
+  "groupParameters": [
+    {
+      "name": "self_trigger_mask",
+      "type": "integer",
+      "defaultValue": 4294967295,
+      "options": [],
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Self-trigger channel enable mask for SAMPA chip 0-3; each bit enables the corresponding physical channel (bit 0 = channel 0)"
+    }
+  ]
 }

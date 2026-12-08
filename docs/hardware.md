@@ -31,6 +31,18 @@ firmware bridge appends two zero bits for AXI byte addressing.
 | `0x500c` | R | Expired ring-window counter |
 | `0x500d` | R | Event-FIFO-capacity drop counter |
 | `0x500e` | W | Write bit 0 to clear capture counters/sticky faults |
+| `0x5010`–`0x5013` | R/W | SAMPA 0–3 self-trigger enable masks, bit c = physical channel c |
+| `0x5014` | R | Trigger-mask interface identifier, exactly `0x544d0001` |
+
+The mask interface is an optional extension to SAM3. The plugin requires both
+the SAM3 ABI and the exact mask identifier before mask accesses. An unavailable
+identifier is treated as unsupported; once supported, mask/identifier read
+failures invalidate the status snapshot. Mask words reset to `0xffffffff`.
+Unlike source selection, mask writes are allowed while armed/running.
+Per-bit 125-to-320 MHz synchronization is not an atomic configuration transfer.
+Readback reports stored registers, not acknowledgement of detector application.
+Firmware BD connections must be made manually; the identifier alone does not
+prove that masks are connected to the detectors.
 
 Source configuration is accepted only while disarmed. Arm at `0x0500` and wait
 for receiver-ready. With the local start source selected, a separate Start

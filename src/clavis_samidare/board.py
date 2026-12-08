@@ -54,6 +54,9 @@ from clavis_samidare.registers import (
     REJECTED_BUSY_COUNT_REGISTER,
     SAMPA_RESET_REGISTER,
     SAMPA_RESET_REQUEST,
+    SELF_TRIGGER_MASK_REGISTERS,
+    SELF_TRIGGER_MASK_ABI_REGISTER,
+    SELF_TRIGGER_MASK_ABI_MAGIC,
     START_SOURCE_REGISTER,
 )
 
@@ -101,6 +104,7 @@ class SamidareBoard(AcquisitionBoard):
         self.reset_settle_time = reset_settle_time
         self.state = SamidareControlState()
         self.group_options: dict[str, dict[str, Any]] = {}
+        self.trigger_mask_available = False
         self.channel_options: dict[str, dict[str, Any]] = {}
 
     def connect(self) -> None:
@@ -216,7 +220,31 @@ class SamidareBoard(AcquisitionBoard):
 
     def set_group(self, group_id: str, options: dict[str, Any]) -> None:
         self._require_connected()
-        self.group_options.setdefault(group_id, {}).update(options)
+        if group_id not in {"0", "1", "2", "3"}:
+            raise InvalidParameterError("SAMIDARE group_id must be a SAMPA chip ID from 0 to 3")
+        if options.keys() - {"self_trigger_mask"}:
+            raise InvalidParameterError("Unknown SAMIDARE group parameter")
+        if not options:
+            return
+        mask = options["self_trigger_mask"]
+        if not isinstance(mask, int) or isinstance(mask, bool) or not 0 <= mask <= 0xFFFFFFFF:
+            raise InvalidParameterError("self_trigger_mask must be an integer between 0 and 4294967295")
+        try:
+            self._refresh_hardware_status()
+        except Exception as exc:
+            self.status_fresh = False
+            self.status_error = str(exc)
+            raise BoardConnectionError(f"Failed to read SAMIDARE self-trigger masks: {exc}") from exc
+        if not self.trigger_mask_available:
+            raise InvalidParameterError("SAMIDARE firmware does not expose the trigger-mask interface")
+        try:
+            self.client.write_register(SELF_TRIGGER_MASK_REGISTERS[int(group_id)], mask)
+        except Exception as exc:
+            # A failed acknowledgement does not prove whether the write landed.
+            self.status_fresh = False
+            self.status_error = str(exc)
+            raise BoardConnectionError(f"Failed to write SAMIDARE self-trigger mask: {exc}") from exc
+        self.group_options[group_id] = {"self_trigger_mask": mask}
 
     def set_global(self, options: dict[str, Any]) -> None:
         self._require_connected()
@@ -313,7 +341,27 @@ class SamidareBoard(AcquisitionBoard):
             rejected_busy_count = 0
             expired_window_count = 0
             fifo_capacity_drop_count = 0
+        # Older SAM3 firmware lacks these optional registers. An absent feature
+        # must not prevent existing controls; once detected, communication errors
+        # must invalidate the snapshot rather than silently hide the feature.
+        try:
+            trigger_mask_abi = self.client.read_register(SELF_TRIGGER_MASK_ABI_REGISTER)
+        except Exception:  # noqa: BLE001
+            if self.trigger_mask_available:
+                raise
+            trigger_mask_abi = None
+        trigger_mask_available = (
+            capture_abi == CAPTURE_ABI_MAGIC and trigger_mask_abi == SELF_TRIGGER_MASK_ABI_MAGIC
+        )
+        group_options = {}
+        if trigger_mask_available:
+            group_options = {
+                str(chip): {"self_trigger_mask": self.client.read_register(address)}
+                for chip, address in enumerate(SELF_TRIGGER_MASK_REGISTERS)
+            }
         self.state = state
+        self.trigger_mask_available = trigger_mask_available
+        self.group_options = group_options
         self.acquiring = acquiring
         self.calibration_status = calibration_status
         self.calibration_debug = debug_low | ((debug_high & 0xFFFFFF) << 32)
@@ -385,6 +433,7 @@ class SamidareBoard(AcquisitionBoard):
             "calibration_terminal_valid": None if detail is None else bool(detail & (1 << 16)),
             "calibration_terminal_failed": None if detail is None else bool(detail & (1 << 17)),
             "capture_abi_compatible": self.capture_abi == CAPTURE_ABI_MAGIC,
+            "self_trigger_mask_available": self.trigger_mask_available,
             "capture_abi_raw": None if self.capture_abi is None else f"0x{self.capture_abi:08x}",
             "run_status_raw": f"0x{self.run_status:08x}",
             "run_armed": self.armed,

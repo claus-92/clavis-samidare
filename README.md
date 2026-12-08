@@ -19,6 +19,16 @@ See the [configuration and operation guide](docs/configuration.md) before using
 real hardware. Register addresses and supported firmware assumptions are
 documented in [hardware notes](docs/hardware.md).
 
+On mask-capable firmware, each SAMPA chip is a group (`0`–`3`) with a 32-bit
+self-trigger enable mask. For example, enable only channels 0–3 on chip 2:
+
+```bash
+clavis boards set-group sam-1 2 self_trigger_mask=0x0000000F
+```
+
+Updated CLAVIS accepts decimal, `0x` hexadecimal and `0b` binary integer input.
+See the operation guide for live-update limitations and firmware requirements.
+
 ## Docker Compose
 
 Keep the two repositories next to each other on the Docker host:

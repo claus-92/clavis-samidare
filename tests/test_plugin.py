@@ -38,6 +38,9 @@ from clavis_samidare.registers import (
     RUN_STATUS_REGISTER,
     SAMPA_RESET_REGISTER,
     SAMPA_RESET_REQUEST,
+    SELF_TRIGGER_MASK_REGISTERS,
+    SELF_TRIGGER_MASK_ABI_REGISTER,
+    SELF_TRIGGER_MASK_ABI_MAGIC,
     START_SOURCE_REGISTER,
 )
 
@@ -113,6 +116,12 @@ def test_parameters_load() -> None:
     assert threshold.minimum == 0
     assert threshold.maximum == 1023
     assert parameters.channelParameters == []
+    mask = parameters.groupParameters[0]
+    assert mask.name == "self_trigger_mask"
+    assert mask.type == "integer"
+    assert mask.minimum == 0
+    assert mask.maximum == 0xFFFFFFFF
+    assert mask.defaultValue == 0xFFFFFFFF
 
 
 def test_samidare_board_uses_injected_client() -> None:
@@ -456,6 +465,137 @@ def test_arm_local_start_and_stop_are_separate_operations() -> None:
         (LOCAL_START_REGISTER, 1),
         (ACQUISITION_ARM_REGISTER, 0),
     ]
+
+
+def make_mask_board(client: RecordingRegisterClient) -> SamidareBoard:
+    client.registers[SELF_TRIGGER_MASK_ABI_REGISTER] = SELF_TRIGGER_MASK_ABI_MAGIC
+    for address in SELF_TRIGGER_MASK_REGISTERS:
+        client.registers[address] = 0xFFFFFFFF
+    board = make_board(client)
+    board.connect()
+    return board
+
+
+@pytest.mark.parametrize("chip", range(4))
+@pytest.mark.parametrize("mask", [0, 1, 0x80000000, 0xFFFFFFFF])
+def test_group_mask_writes_full_chip_register(chip: int, mask: int) -> None:
+    client = RecordingRegisterClient()
+    board = make_mask_board(client)
+    client.registers[RUN_STATUS_REGISTER] = RUN_ARMED | RUN_ACTIVE
+
+    board.set_group(str(chip), {"self_trigger_mask": mask})
+
+    assert client.writes == [(SELF_TRIGGER_MASK_REGISTERS[chip], mask)]
+    status = board.get_status()
+    assert status.acquiring
+    assert status.global_options["self_trigger_mask_available"] is True
+    assert status.group_options == {
+        str(n): {"self_trigger_mask": mask if n == chip else 0xFFFFFFFF}
+        for n in range(4)
+    }
+    assert status.channel_options == {}
+
+
+@pytest.mark.parametrize("chip,options", [
+    ("4", {"self_trigger_mask": 0}),
+    ("-1", {"self_trigger_mask": 0}),
+    ("01", {"self_trigger_mask": 0}),
+    ("sampa0", {"self_trigger_mask": 0}),
+    ("0", {"self_trigger_mask": -1}),
+    ("0", {"self_trigger_mask": 0x100000000}),
+    ("0", {"self_trigger_mask": True}),
+    ("0", {"self_trigger_mask": 1.0}),
+    ("0", {"self_trigger_mask": "0xFFFFFFFF"}),
+    ("0", {"self_trigger_mask": 0, "unknown": 1}),
+])
+def test_group_mask_rejects_invalid_requests_without_writes(chip, options) -> None:
+    client = RecordingRegisterClient()
+    board = make_mask_board(client)
+    with pytest.raises(InvalidParameterError):
+        board.set_group(chip, options)
+    assert client.writes == []
+
+
+@pytest.mark.parametrize("identifier", [0, 0x544D0002])
+def test_old_or_unknown_mask_interface_is_unavailable(identifier: int) -> None:
+    client = RecordingRegisterClient()
+    client.registers[SELF_TRIGGER_MASK_ABI_REGISTER] = identifier
+    board = make_board(client)
+    board.connect()
+    status = board.get_status()
+    assert status.status_fresh
+    assert status.group_options == {}
+    assert status.global_options["self_trigger_mask_available"] is False
+    with pytest.raises(InvalidParameterError, match="trigger-mask interface"):
+        board.set_group("0", {"self_trigger_mask": 0})
+    assert client.writes == []
+
+
+def test_missing_mask_identifier_preserves_legacy_controls() -> None:
+    class MissingMaskClient(RecordingRegisterClient):
+        def read_register(self, address: int) -> int:
+            if address == SELF_TRIGGER_MASK_ABI_REGISTER:
+                raise TimeoutError("register absent")
+            return super().read_register(address)
+
+    client = MissingMaskClient()
+    board = make_board(client)
+    board.connect()
+    board.set_global({"trigger_threshold": 123})
+    assert board.get_status().global_options["trigger_threshold"] == 123
+    assert board.get_status().group_options == {}
+
+
+def test_mask_status_observes_external_writes_and_preserves_complete_snapshot_on_failure() -> None:
+    class MaskReadClient(RecordingRegisterClient):
+        fail_address: int | None = None
+
+        def read_register(self, address: int) -> int:
+            if address == self.fail_address:
+                raise TimeoutError("mask read timeout")
+            return super().read_register(address)
+
+    client = MaskReadClient()
+    board = make_mask_board(client)
+    client.registers[SELF_TRIGGER_MASK_REGISTERS[2]] = 15
+    assert board.get_status().group_options["2"]["self_trigger_mask"] == 15
+    client.registers[SELF_TRIGGER_MASK_REGISTERS[0]] = 0
+    client.fail_address = SELF_TRIGGER_MASK_REGISTERS[3]
+    status = board.get_status()
+    assert not status.status_fresh
+    assert status.group_options["0"]["self_trigger_mask"] == 0xFFFFFFFF
+    assert status.group_options["2"]["self_trigger_mask"] == 15
+    assert status.global_options["status_error"] == "mask read timeout"
+    with pytest.raises(BoardConnectionError, match="mask read timeout"):
+        board.set_group("0", {"self_trigger_mask": 0})
+    assert client.writes == []
+    assert not board.status_fresh
+    client.fail_address = SELF_TRIGGER_MASK_ABI_REGISTER
+    assert not board.get_status().status_fresh
+    client.fail_address = None
+    assert board.get_status().group_options["0"]["self_trigger_mask"] == 0
+
+
+def test_mask_write_failure_does_not_claim_requested_value() -> None:
+    class MaskWriteClient(RecordingRegisterClient):
+        def write_register(self, address: int, value: int) -> None:
+            if address in SELF_TRIGGER_MASK_REGISTERS:
+                raise TimeoutError("mask write timeout")
+            super().write_register(address, value)
+
+    board = make_mask_board(MaskWriteClient())
+    with pytest.raises(BoardConnectionError, match="mask write timeout"):
+        board.set_group("0", {"self_trigger_mask": 0})
+    assert not board.status_fresh
+    assert board.group_options["0"]["self_trigger_mask"] == 0xFFFFFFFF
+
+
+def test_connect_power_and_arm_do_not_write_masks() -> None:
+    client = RecordingRegisterClient()
+    board = make_mask_board(client)
+    board.power_on()
+    board.arm_acquisition()
+    assert all(address not in SELF_TRIGGER_MASK_REGISTERS for address, _ in client.writes)
 
 
 @pytest.mark.parametrize("start_source", ["gpio0", "mikumari"])
